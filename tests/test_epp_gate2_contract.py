@@ -24,17 +24,13 @@ import json
 import multiprocessing as mp
 import os
 from pathlib import Path
-import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 
 from aiohttp import web
+from transformers import PreTrainedTokenizerBase
 
-_INTEGRATION_DIR = str(Path(__file__).resolve().parent / "required" / "integration")
-if _INTEGRATION_DIR not in sys.path:
-    sys.path.insert(0, _INTEGRATION_DIR)
-
-from fake_openai_server import FakeOpenAIServer, StreamEvent  # noqa: E402
+from tests.required.integration.fake_openai_server import FakeOpenAIServer, StreamEvent
 
 from inference_perf.client.modelserver.base import ModelServerClient  # noqa: E402
 from inference_perf.client.modelserver.metrics import CounterMetric, GaugeMetric, HistogramMetric  # noqa: E402
@@ -71,30 +67,32 @@ RESPONSE_SCRIPT = [
 ]
 
 
-class _DeterministicWordTokenizer:
-    """Offline deterministic tokenizer backend avoiding HuggingFace network downloads."""
+class _DeterministicWordTokenizer(PreTrainedTokenizerBase):
+    """Offline picklable deterministic tokenizer backend avoiding HuggingFace network downloads."""
 
-    def encode(self, text: str) -> List[int]:
+    def __init__(self) -> None:
+        pass
+
+    def encode(self, text: str, *args: object, **kwargs: object) -> List[int]:
         # Produce position-distinct token IDs across the corpus so distinct block offsets
         # always decode to distinct strings.
         words = text.split()
         return [idx + 1 for idx, _ in enumerate(words)]
 
-    def decode(self, tokens: List[int]) -> str:
-        return " ".join(f"tok_{t}" for t in tokens)
+    def decode(self, token_ids: object, *args: object, **kwargs: object) -> str:
+        if isinstance(token_ids, list):
+            return " ".join(f"tok_{t}" for t in token_ids)
+        return str(token_ids)
 
 
 class OfflineCustomTokenizer(CustomTokenizer):
     """CustomTokenizer shim backed by ``_DeterministicWordTokenizer``."""
 
     def __init__(self) -> None:
-        self._inner = _DeterministicWordTokenizer()
+        self.tokenizer: PreTrainedTokenizerBase = _DeterministicWordTokenizer()
 
     def count_tokens(self, text: str, add_special_tokens: bool = True) -> int:
         return len(text.split())
-
-    def get_tokenizer(self) -> Any:
-        return self._inner
 
 
 class Gate2FakeServerClient(openAIModelServerClient):
@@ -137,7 +135,7 @@ class RecordedChatRequest:
     completion_time: float
     fairness_id: str
     headers: Dict[str, str]
-    payload: Dict[str, Any]
+    payload: Dict[str, object]
 
 
 class RecordingFakeOpenAIServer(FakeOpenAIServer):
@@ -193,7 +191,7 @@ def _write_standalone_step2a_fixture(out_dir: Path) -> Path:
         status_code: int = 200,
         termination: str = "natural",
         api_time_s: float = 0.08,
-    ) -> Dict[str, Any]:
+    ) -> Dict[str, object]:
         return {
             "v": 1,
             "key_fingerprint": fp,
@@ -400,13 +398,18 @@ async def test_epp_gate2_replay_contract(tmp_path: Path) -> None:
     turn0_system_prompts: List[str] = []
     turn0_user_prompts: List[str] = []
     for sid, reqs in sorted(parent_streams.items()):
-        msgs = reqs[0].payload["messages"]
-        assert len(msgs) >= 2, f"Expected [system, user] messages on Turn 0 of {sid}, got {msgs}"
-        assert msgs[0]["role"] == "system"
-        assert isinstance(msgs[0]["content"], str) and len(msgs[0]["content"]) > 0
-        assert msgs[1]["role"] == "user"
-        turn0_system_prompts.append(msgs[0]["content"])
-        turn0_user_prompts.append(msgs[1]["content"])
+        raw_msgs = reqs[0].payload["messages"]
+        assert isinstance(raw_msgs, list) and len(raw_msgs) >= 2, (
+            f"Expected [system, user] messages on Turn 0 of {sid}, got {raw_msgs}"
+        )
+        msg0, msg1 = raw_msgs[0], raw_msgs[1]
+        assert isinstance(msg0, dict) and isinstance(msg1, dict)
+        assert msg0["role"] == "system"
+        assert isinstance(msg0["content"], str) and len(msg0["content"]) > 0
+        assert msg1["role"] == "user"
+        assert isinstance(msg1["content"], str)
+        turn0_system_prompts.append(msg0["content"])
+        turn0_user_prompts.append(msg1["content"])
 
     assert len(set(turn0_system_prompts)) == 1, (
         "All 3 sessions sharing the 2-block system prompt must synthesize byte-identical "
