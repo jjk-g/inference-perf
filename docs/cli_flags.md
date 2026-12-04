@@ -7,13 +7,21 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `-c`, `--config_file` | str | Config File |
 | `-a`, `--analyze` | list of str | Path to a report directories to analyze |
 | `-u`, `--unified_analysis_dir` | str | Unified analysis directory path |
+| `--analyze-labels` | list of str | Display names for the --analyze report directories, in the same order. The unified analysis legend uses them |
+| `--analyze-rate` | Enum (achieved, requested) | Request rate on the QPS axis of the analysis charts: the achieved rate or the requested (configured) rate (default: achieved) |
+| `--analyze-latency-stat` | str | Latency statistic in the analysis charts: mean, median, min, max or a percentile such as p90 or p99 (default: mean) |
+| `--analyze-group-by-labels` | list of str | Group the requests of each --analyze report directory by request label and summarize each group. Each value is one grouping of comma-separated labels: 'tenant tenant,priority' summarizes per tenant and per (tenant, priority) pair. Needs the per-request report of the run |
 | `--log-level` | Enum (DEBUG, INFO, WARNING, ERROR, CRITICAL) | Logging level (default: INFO) |
-| `--api.type` | Enum (completion, chat, anthropic_messages, embeddings, rerank) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, embeddings or rerank. |
+| `--api.type` | Enum (completion, chat, anthropic_messages, embeddings, rerank, sglang_generate) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, embeddings, rerank or SGLang's native /generate. |
 | `--api.streaming` | boolean | Stream responses instead of waiting for the full response. Enables TTFT and TPOT metrics. |
 | `--api.headers` | JSON | Additional HTTP headers to send with every request. |
 | `--api.slo_unit` | str | Time unit for SLO header values: 's', 'ms' or 'us'. Defaults to 'ms'. |
 | `--api.slo_tpot_header` | str | Request header carrying the per-request TPOT SLO threshold. Defaults to 'x-slo-tpot-<slo_unit>'. |
 | `--api.slo_ttft_header` | str | Request header carrying the per-request TTFT SLO threshold. Defaults to 'x-slo-ttft-<slo_unit>'. |
+| `--api.slo_request_latency_header` | str | Request header carrying the per-request end-to-end latency or deadline SLO threshold. Defaults to 'x-slo-request-latency-<slo_unit>'. |
+| `--api.async_polling.poll_url_template` | str | Relative URL path (joined to server.base_url) polled after a 202 response, with '{id}' replaced by the request ID. |
+| `--api.async_polling.id_json_field` | str | Dot-separated JSON field in the 202 response body carrying the request ID. |
+| `--api.async_polling.poll_interval_sec` | float | Seconds between GET status polls while the server answers 202. |
 | `--api.response_format.type` | Enum (json_schema, json_object) | Structured output mode: a full JSON schema or any JSON object. |
 | `--api.response_format.name` | str | Name given to the JSON schema in the request payload. |
 | `--api.response_format.json_schema` | JSON | JSON schema the model output must conform to when type is 'json_schema'. |
@@ -26,8 +34,10 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--api.rerank.documents_field` | str | Request field name carrying the list of candidate documents. |
 | `--api.rerank.top_n` | int | Optional top_n sent to the server to limit the number of results returned. 0 means all results. |
 | `--api.session_id_header_key` | str | Header used to send the session ID with each request in multi-turn benchmarks. |
+| `--api.clean_tool_schemas` | boolean | Rewrite tool parameter schemas into the subset strict servers accept (e.g. vLLM with xgrammar): drop keys such as 'default' and 'title', collapse anyOf/oneOf, coerce object-valued additionalProperties to false. Changes the prompt; use only when the server rejects the recorded schemas. |
+| `--api.return_token_ids` | boolean | Ask the server for the token ids of each streamed chunk (vLLM 'return_token_ids') and build the token timeline from them instead of re-tokenizing the text. Makes the client/server token count check exact, tool turns included. Streaming chat and completion only. A server that does not know the field may reject the request. |
 | `--api.session_token_header_key` | str | Response header carrying a server-assigned session token, replayed as a request header on later requests of the same session to keep router session affinity. |
-| `--data.type` | Enum (mock, shareGPT, synthetic, random, shared_prefix, cnn_dailymail, infinity_instruct, billsum_conversations, otel_trace_replay, weka_trace_replay, conversation_replay, visionarena, synthetic_agentic) | Dataset or generator used to produce prompts. |
+| `--data.type` | Enum (mock, shareGPT, synthetic, random, shared_prefix, cnn_dailymail, infinity_instruct, billsum_conversations, otel_trace_replay, weka_trace_replay, tracelab_trace_replay, conversation_replay, visionarena, synthetic_agentic) | Dataset or generator used to produce prompts. |
 | `--data.path` | str | Path to the downloaded ShareGPT dataset. Only used by the 'shareGPT' type. |
 | `--data.load_timeout` | float | Deadline in seconds for Hub dataset initialization, including startup row reads. Does not bound later streaming iteration. Null disables the deadline. |
 | `--data.corpus_file_path` | str | Path to a text file to use as the prompt tokenization corpus instead of the default hardcoded sonnet |
@@ -162,6 +172,9 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--data.otel_trace_replay.disable_output_substitution` | boolean | When True, replay each call with its recorded assistant output (text and tool calls) instead of substituting the live output from predecessor calls. Dependency timing (waiting for predecessors) is still enforced. Default False preserves faithful live-output replay. |
 | `--data.otel_trace_replay.attribute_to_header_map` | JSON | Map OTel span attributes to HTTP headers |
 | `--data.otel_trace_replay.attribute_to_label_map` | JSON | Map OTel span attributes to metrics reporting labels |
+| `--data.otel_trace_replay.replay_request_params` | JSON | Recorded request parameters to replay when supported by the target API. Empty preserves default payloads. |
+| `--data.otel_trace_replay.remote_cache_dir` | str | Local directory caching traces read from s3:// entries (compressed, as stored). Defaults to <system temp dir>/inference-perf-<user>/trace-cache; in Kubernetes, point it at an emptyDir. |
+| `--data.otel_trace_replay.remote_cache_max_gb` | float | Disk budget in GB for remote_cache_dir, enforced by least-recently-used eviction. When every matched object fits, all are downloaded before the run; otherwise upcoming sessions are downloaded ahead. A running session keeps its trace until it ends, so many concurrent sessions can exceed the budget by their own files. 0 keeps only running sessions' traces. |
 | `--data.weka_trace_replay.use_static_model` | boolean | Use a single static model for all requests |
 | `--data.weka_trace_replay.static_model_name` | str | Static model name (required if use_static_model=True) |
 | `--data.weka_trace_replay.model_mapping` | JSON | Map recorded model names to target models |
@@ -176,6 +189,7 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--data.weka_trace_replay.skip_invalid_files` | boolean | Skip invalid trace files instead of failing |
 | `--data.weka_trace_replay.bad_tool_call_handling` | Enum (none, use_recorded) | How to handle tool_calls whose function.arguments is not valid JSON. none (default): no mitigation, bytes propagate and vLLM may return HTTP 400 on the next turn. use_recorded: discard the live response and substitute the recorded assistant message at the affected slot; the recorded tool_call_id flows into the recorded role:tool successor unchanged. |
 | `--data.weka_trace_replay.separate_subagent_session_ids` | boolean | Give each subagent stream its own request session ID, shaped as <parent_id>::sa:<agent_id>:s<stream_index>. Parent IDs stay unchanged. Defaults to False so all requests in a trace share the parent ID. |
+| `--data.weka_trace_replay.global_hash_scope` | boolean | Seed KV-block token synthesis globally on (base_seed, hash_id) rather than per-session on (base_seed, trace_id, hash_id). Enable for globally hash-scoped datasets (e.g. epp-trace-compact output) so identical hash_ids across distinct sessions synthesize byte-identical prompt blocks for cross-session prefix cache sharing. Defaults to False to preserve per-session isolation on legacy traces. |
 | `--data.weka_trace_replay.trace_directory` | str | Directory containing Weka JSON trace files |
 | `--data.weka_trace_replay.trace_files` | JSON | List of paths to specific Weka JSON trace files |
 | `--data.weka_trace_replay.hf_dataset_path` | JSON | HuggingFace dataset path. Can be:
@@ -194,6 +208,33 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--data.weka_trace_replay.default_block_size` | int | Default block size if not specified in trace |
 | `--data.weka_trace_replay.num_dataset_entries` | int | Max number of dataset traces to load from HuggingFace |
 | `--data.weka_trace_replay.datagen_workers` | int | Number of processes used to reconstruct trace sessions during data generation. Defaults to the number of CPUs available to the process (the minimum of the scheduling affinity and the cgroup CPU quota), capped at the trace count. Set to 1 to disable multiprocessing. Parallel building requires Linux; other platforms build serially. Output is deterministic and identical regardless of this value. |
+| `--data.tracelab_trace_replay.use_static_model` | boolean | Use a single static model for all requests |
+| `--data.tracelab_trace_replay.static_model_name` | str | Static model name (required if use_static_model=True) |
+| `--data.tracelab_trace_replay.model_mapping` | JSON | Map recorded model names to target models |
+| `--data.tracelab_trace_replay.default_max_tokens` | int | Default max_tokens if not specified in trace |
+| `--data.tracelab_trace_replay.override_tool_call_max_tokens` | boolean | Add tiered headroom to recorded tool-call max_tokens |
+| `--data.tracelab_trace_replay.tool_choice_mode` | Enum (force_recorded, as_recorded) | Whether to inject a tool_choice policy on recorded tool-call turns. 'force_recorded' (default) forces the recorded function, or 'required' when the recorded turn made several calls or named a tool absent from this turn's list. 'as_recorded' injects nothing, leaving the choice to the model, at the cost of turns where it answers in prose and the recorded tool results no longer match. |
+| `--data.tracelab_trace_replay.inject_random_session_id` | boolean | Inject random string into unique segments to invalidate KV-cache between sessions |
+| `--data.tracelab_trace_replay.duplicate_sessions_target` | int | Target number of sessions to reach by duplicating existing sessions. If None, no duplication occurs. |
+| `--data.tracelab_trace_replay.max_wait_ms` | int | Maximum inter-event wait time in milliseconds. Caps the delay between predecessor completion and event dispatch to avoid reproducing unusually long tool/agent execution times from the original trace. |
+| `--data.tracelab_trace_replay.predecessor_wait_timeout_sec` | float | Seconds to wait for predecessor events to complete before failing. 0 waits indefinitely; use with care because a genuinely stuck predecessor will then never time out and successors will wait forever. |
+| `--data.tracelab_trace_replay.include_errors` | boolean | Include spans with error status |
+| `--data.tracelab_trace_replay.skip_invalid_files` | boolean | Skip invalid trace files instead of failing |
+| `--data.tracelab_trace_replay.bad_tool_call_handling` | Enum (none, use_recorded) | How to handle tool_calls whose function.arguments is not valid JSON. none (default): no mitigation, bytes propagate and vLLM may return HTTP 400 on the next turn. use_recorded: discard the live response and substitute the recorded assistant message at the affected slot; the recorded tool_call_id flows into the recorded role:tool successor unchanged. |
+| `--data.tracelab_trace_replay.trace_directory` | str | Directory containing TraceLab JSONL trace files |
+| `--data.tracelab_trace_replay.trace_files` | JSON | List of paths to specific TraceLab JSONL trace files |
+| `--data.tracelab_trace_replay.hf_dataset_path` | JSON | HuggingFace dataset path. Can be:
+  - String: 'username/dataset-name'
+  - Dict: {'path': 'username/dataset-name', 'revision': 'main', 'split': 'train'}
+Any extra keys in the dict are passed as kwargs to datasets.load_dataset(). |
+| `--data.tracelab_trace_replay.filter` | str | Lambda expression to filter sessions. Applied uniformly to all data sources.
+Receives the session dict plus derived aggregates: max_tokens (largest
+single-round input+output), total_tokens, and num_rounds.
+Example: "lambda x: x['max_tokens'] < 262144"
+Security: Filter expressions use eval() and should only contain trusted input. |
+| `--data.tracelab_trace_replay.num_dataset_entries` | int | Max number of sessions to load, applied to every source (local files and HuggingFace). Reading stops once this many sessions pass the filter, so a small benchmark does not materialize the full corpus. |
+| `--data.tracelab_trace_replay.trace_idle_gap_cap_seconds` | float | Cap idle timing gaps between rounds in seconds. Null or <= 0 disables the cap, which replays the recorded think time verbatim (useful for KV-cache TTL/eviction benchmarks). The runtime clamps every event wait to max_wait_ms, so when max_wait_ms is left unset it is raised to match this cap. |
+| `--data.tracelab_trace_replay.ignore_trace_delays` | boolean | Ignore delays from original trace and run back-to-back. Overrides trace_idle_gap_cap_seconds: every inter-round gap is set to zero. |
 | `--data.conversation_replay.seed` | int | Random seed for deterministic generation |
 | `--data.conversation_replay.num_conversations` | int | Number of conversation blueprints to generate |
 | `--data.conversation_replay.shared_system_prompt_len` | int | Fixed shared system prompt length in tokens |
@@ -354,7 +395,7 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--data.synthetic_agentic.context_compaction.target_tokens.variance` | float | Variance of the distribution. Exclusive with 'std_dev'. |
 | `--data.synthetic_agentic.context_compaction.target_tokens.skew` | float | Skewness of the distribution. Only used when type is 'skew_normal'. |
 | `--data.use_chat_template` | boolean | Wrap each generated prompt in the tokenizer's chat template as a single user turn before sending it on the completions path, reproducing the request shape of harnesses that benchmark with chat templating enabled. The input length distribution targets the fully templated prompt, so the server-side prefill token count still matches the configured length. Only supported by the 'random' type; setting it with any other type is a config error. |
-| `--load.type` | Enum (constant, poisson, trace_replay, concurrent, trace_session_replay) | Load pattern used to schedule requests. |
+| `--load.type` | Enum (constant, poisson, trace_replay, concurrent, trace_session_replay, batch) | Load pattern used to schedule requests. |
 | `--load.interval` | float | Seconds to wait between stages. |
 | `--load.stages` | JSON | Load stages to run in sequence. The stage fields depend on the load type. |
 | `--load.sweep.type` | Enum (geometric, linear) | How stage rates are spaced up to the saturation rate: 'geometric' or 'linear'. |
@@ -372,7 +413,7 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--load.request_timeout` | float | Per-request timeout in seconds. |
 | `--load.request_retries` | int | How many extra attempts to make when a request fails before response headers were obtained -- a connection refused, reset, or dropped from the pool. Faults raised once a response was established are never retried, since re-sending could mix or discard token-level measurements; neither are timeouts or TLS configuration errors, which fail identically on every attempt. A failed attempt can still have reached the server, so a retry is cheap for the client but not free for the endpoint. Defaults to 0, preserving the historical behavior of failing on the first fault. request_timeout applies per attempt, so worst-case wall time per request becomes (1 + request_retries) * request_timeout plus backoff. |
 | `--load.request_retry_backoff_sec` | float | Base delay before the first retry, in seconds. Each further retry doubles it and adds jitter, so attempts do not resynchronize into bursts against a server that is already dropping connections. Ignored when request_retries is 0. |
-| `--load.stage_teardown_grace_seconds` | float | How long to let in-flight requests finish after a stage ends or times out, before they are cancelled. Teardown is bounded: once the grace (plus a fixed margin) expires, remaining work is force-cancelled and unresponsive workers are terminated and respawned, so report generation always runs. Set to 0 to cancel in-flight requests immediately at stage end. The teardown window is excluded from the stage's reported end_time and metrics windows; it is reported separately as teardown_duration. |
+| `--load.stage_teardown_grace_seconds` | float | How long to let in-flight requests finish after a stage ends or times out, before they are cancelled. Teardown is bounded: once the grace (plus a fixed margin) expires, remaining work is force-cancelled and unresponsive workers are terminated and respawned, so report generation always runs. Set to 0 to cancel in-flight requests immediately at stage end. A request cancelled this way is reported under cancelled, beside successes and failures, with error type StageTeardownCancelled: it is the stage's deadline, not a request_timeout failure (TimeoutError), and it counts as neither a success nor a failure. The teardown window is excluded from the stage's reported end_time and metrics windows; it is reported separately as teardown_duration. |
 | `--load.lora_traffic_split` | JSON | Traffic split across LoRA adapters. Splits must sum to 1.0. |
 | `--load.base_seed` | int | Base random seed for load generation. Defaults to the current time. |
 | `--metrics.type` | Enum (prometheus, default) | Metrics client used to collect server-side metrics. |
@@ -389,7 +430,7 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--report.request_lifecycle.per_request_fields.request` | boolean | Include the raw request payload in per-request report entries. |
 | `--report.request_lifecycle.per_request_fields.response` | boolean | Include the raw response payload in per-request report entries. |
 | `--report.request_lifecycle.per_request_fields.info` | boolean | Include response metadata in per-request report entries. |
-| `--report.request_lifecycle.per_request_fields.response_chunks` | boolean | Include raw streamed chunks, content and reasoning, in per-request metadata. |
+| `--report.request_lifecycle.per_request_fields.response_chunks` | boolean | Include raw streamed chunks, including text, reasoning and tool arguments, in per-request metadata. |
 | `--report.request_lifecycle.per_request_fields.computed_metrics` | boolean | Include computed per-request latency and token metrics in report entries. |
 | `--report.request_lifecycle.per_adapter` | boolean | Generate a report for each LoRA adapter. |
 | `--report.request_lifecycle.per_adapter_stage` | boolean | Generate a report for each LoRA adapter within each load stage. |
@@ -420,9 +461,12 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--server.api_key` | str | API key sent as a bearer token with each request. Redacted in the logged and saved config. |
 | `--server.cert_path` | str | Path to a client TLS certificate file. |
 | `--server.key_path` | str | Path to the private key for the client TLS certificate. |
+| `--server.wait_for` | Enum (ready, reachable, none) | What to wait for before the first request: 'ready' (the readiness route answers 200 or 404), 'reachable' (any HTTP response) or 'none'. 'reachable' and 'none' require model_name and skip the /v1/models lookups. |
+| `--server.wait_timeout` | float | Seconds the wait_for wait may last before the run fails. Applies to 'ready' and 'reachable'. Defaults to 600. |
 | `--tokenizer.pretrained_model_name_or_path` | str | HuggingFace model name or local path of the tokenizer to load. |
 | `--tokenizer.trust_remote_code` | boolean | Allow the tokenizer to execute code from its repository when loading. |
 | `--tokenizer.token` | str | HuggingFace access token used to download the tokenizer. Redacted in the logged and saved config. |
 | `--tokenizer.load_timeout` | float | Deadline in seconds for loading the tokenizer, including any download from Hugging Face Hub. Null disables the deadline. |
 | `--circuit_breakers` | JSON | Circuit breakers that stop the run when observed metrics cross configured thresholds. |
 | `--observability.metrics.port` | int | Port the runtime metrics endpoint listens on. Setting it turns the endpoint on. 0 picks an ephemeral port, logged at startup. |
+| `--observability.metrics.linger_seconds` | float | Seconds the runtime metrics endpoint stays up after the run ends, counted from the end of the load, so a scrape can collect the final values. Report generation and saving happen inside this window. Set it to at least the scrape interval. 0 stops the endpoint once the reports are saved. SIGINT or SIGTERM ends the wait. |

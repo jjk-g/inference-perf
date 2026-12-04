@@ -33,12 +33,13 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field, replace as dc_replace
 from enum import Enum
-from multiprocessing.managers import SyncManager
+from multiprocessing.managers import DictProxy, SyncManager
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from aiohttp import ClientResponse
 from PIL import Image as PILImage
 
+from inference_perf.apis.tool_output import chat_tool_calls, count_tool_tokens, message_tool_texts
 from inference_perf.apis import (
     ChatCompletionAPIData,
     ErrorResponseInfo,
@@ -59,6 +60,7 @@ from inference_perf.apis.anthropic_messages import (
 )
 from inference_perf.apis.chat import ChatMessage, reasoning_field
 from inference_perf.apis.image_parts import base64_size, image_bytes, is_image_part, to_otel_part
+from inference_perf.apis.response_errors import EmptyResponseError, InBandError, in_band_error
 from inference_perf.payloads import Image, Images, RequestMetrics, Text
 from inference_perf.apis.streaming_parser import parse_sse_stream
 from inference_perf.config import APIConfig, APIType, DataConfig, SessionReplayConfig
@@ -68,6 +70,11 @@ from inference_perf.datagen.replay.replay_graph_types import InputSegment, Repla
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
 logger = logging.getLogger(__name__)
+
+# These are API-level vocabularies, not guarantees about any particular model.
+# OpenAI Chat Completions API reference; Anthropic Messages effort guide.
+_CHAT_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
+_ANTHROPIC_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 
 def replayed_images(messages: List[ChatMessage]) -> Optional[Images]:
@@ -467,6 +474,7 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
     # Whether to inject a tool_choice on recorded tool-call turns.
     # See SessionReplayConfig.tool_choice_mode.
     tool_choice_mode: ToolChoiceMode = ToolChoiceMode.FORCE_RECORDED
+    reasoning_effort: Optional[str] = None
     # Seconds to wait for predecessors before failing this event. 0 waits indefinitely;
     # see SessionReplayConfig.predecessor_wait_timeout_sec.
     predecessor_wait_timeout_sec: float = 3600.0
@@ -489,6 +497,8 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
         self, effective_model_name: str, max_tokens: int, ignore_eos: bool, streaming: bool
     ) -> Dict[str, Any]:
         payload = await super().to_request_body(effective_model_name, max_tokens, ignore_eos, streaming)
+        if self.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.reasoning_effort
 
         if self.expected_output_is_tool_call and self.tool_definitions:
             # A forced tool call MUST stop at its natural end-of-sequence: the model
@@ -517,9 +527,7 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
                     f"overwriting with replay-enforced value."
                 )
             names = self.expected_output_tool_names or []
-            # Build available set from self.tool_definitions (the raw list). The name
-            # field is set explicitly in to_request_body and is NOT passed through
-            # _clean_parameters, so it survives schema cleaning unchanged.
+            # Build available set from self.tool_definitions (the raw list).
             available = {t["name"] for t in self.tool_definitions if "name" in t}
             if len(names) == 1 and names[0] in available:
                 # Force the exact function the original trace recorded. This maximises
@@ -1088,29 +1096,9 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
 
         actual_tool_names: List[str] = []
         if config.streaming:
-            # Accumulate tool_call chunks alongside text content.
-            # delta.tool_calls is a list of partial objects; each chunk carries an
-            # index that identifies which tool call it belongs to.
-            tool_call_chunks = {}
 
             def _extract_streaming_content(data: Dict[str, Any]) -> Optional[str]:
                 delta = data.get("choices", [{}])[0].get("delta", {})
-                for chunk in delta.get("tool_calls") or []:
-                    idx = chunk.get("index", 0)
-                    if idx not in tool_call_chunks:
-                        tool_call_chunks[idx] = {
-                            "id": chunk.get("id", ""),
-                            "type": chunk.get("type", "function"),
-                            "function": {"name": "", "arguments": ""},
-                        }
-                    fn = chunk.get("function") or {}
-                    if fn.get("name"):
-                        tool_call_chunks[idx]["function"]["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        tool_call_chunks[idx]["function"]["arguments"] += fn["arguments"]
-                    if chunk.get("id"):
-                        tool_call_chunks[idx]["id"] = chunk["id"]
-
                 content = delta.get("content")
                 return str(content) if content is not None else None
 
@@ -1119,6 +1107,15 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
                 extract_content=_extract_streaming_content,
                 extract_reasoning=lambda data: reasoning_field(data.get("choices", [{}])[0].get("delta", {})),
             )
+            # As in ChatCompletionAPIData: a stream with no generated text, no tool call
+            # and no usage is not a completion, so the turn fails instead of replying "".
+            if (
+                not parsed.output_text
+                and not parsed.reasoning_text
+                and not parsed.has_tool_calls
+                and parsed.server_usage is None
+            ):
+                raise EmptyResponseError(parsed.raw_content)
             text_content, chunk_times, response_chunks, server_usage = (
                 parsed.output_text,
                 parsed.chunk_times,
@@ -1135,8 +1132,8 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
                 output_text = text_content
 
             streaming_output_message: Optional[Dict[str, Any]] = None
-            if tool_call_chunks:
-                live_tool_calls = [tool_call_chunks[i] for i in sorted(tool_call_chunks)]
+            if parsed.tool_calls:
+                live_tool_calls = parsed.tool_calls
                 streaming_output_message = {"role": "assistant", "tool_calls": live_tool_calls}
                 if text_content:
                     streaming_output_message["content"] = text_content
@@ -1147,38 +1144,43 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
                 streaming_output_message["reasoning_content"] = reasoning_text
 
             prompt_len = self._resolve_prompt_tokens(server_usage, tokenizer)
-            server_completion_tokens = server_usage.get("completion_tokens") if server_usage else None
-            if server_completion_tokens is not None:
-                output_len = int(server_completion_tokens)
-            else:
-                tc_text = ""
-                if tool_call_chunks:
-                    tc_text = json.dumps([tool_call_chunks[i] for i in sorted(tool_call_chunks)], ensure_ascii=False)
-                output_len = tokenizer.count_tokens(output_text + tc_text)
+            output_len = sum(
+                tokenizer.count_tokens(part, add_special_tokens=False) for part in (text_content, reasoning_text) if part
+            )
+            output_len += count_tool_tokens(tokenizer, [*parsed.tool_names, *parsed.tool_arguments])
             info = SessionInferenceInfo(
                 request_metrics=RequestMetrics(text=Text(input_tokens=prompt_len), image=replayed_images(self.messages)),
                 response_metrics=StreamedResponseMetrics(
                     response_chunks=response_chunks,
                     chunk_times=chunk_times,
                     output_tokens=output_len,
-                    output_token_times=parsed.generated_chunk_times,
+                    output_token_times=parsed.token_id_times or parsed.generated_chunk_times,
+                    token_ids_returned=bool(parsed.token_id_times),
                     server_usage=server_usage,
                     reasoning_chunks=parsed.reasoning_chunks,
                     reasoning_chunk_times=parsed.reasoning_chunk_times,
+                    tool_chunks=parsed.tool_chunks,
+                    tool_chunk_times=parsed.tool_chunk_times,
+                    has_tool_calls=parsed.has_tool_calls,
                 ),
                 lora_adapter=lora_adapter,
                 output_text=output_text or None,
                 output_message=streaming_output_message,
                 extra_info={"raw_response": raw_content},
             )
-            actual_tool_names = [tool_call_chunks[i]["function"]["name"] for i in sorted(tool_call_chunks)]
+            actual_tool_names = [call["function"]["name"] for call in parsed.tool_calls]
         else:
             data = await response.json()
+            # A 200 whose body is an error payload is that error, not a success.
+            if (error_payload := in_band_error(data)) is not None:
+                raise InBandError(error_payload)
             server_usage = data.get("usage")
             prompt_len = self._resolve_prompt_tokens(server_usage, tokenizer)
             choices = data.get("choices", [])
             output_message: Optional[Dict[str, Any]] = None
             tool_calls = None
+            text_content = ""
+            reasoning_content = ""
             if choices:
                 msg_dict = choices[0].get("message", {})
                 text_content = msg_dict.get("content", "") or ""
@@ -1200,14 +1202,14 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
 
                 if reasoning_content:
                     output_message["reasoning_content"] = reasoning_content
-            server_completion_tokens = server_usage.get("completion_tokens") if server_usage else None
-            if server_completion_tokens is not None:
-                output_len = int(server_completion_tokens)
-            else:
-                tc_text = ""
-                if tool_calls:
-                    tc_text = json.dumps(tool_calls, ensure_ascii=False)
-                output_len = tokenizer.count_tokens(output_text + tc_text)
+            # As in ChatCompletionAPIData: no text, no tool call and no usage means the
+            # body is not a completion, so the turn fails instead of replying "".
+            if not text_content and not reasoning_content and not tool_calls and server_usage is None:
+                raise EmptyResponseError()
+            output_len = sum(
+                tokenizer.count_tokens(part, add_special_tokens=False) for part in (text_content, reasoning_content) if part
+            )
+            output_len += count_tool_tokens(tokenizer, message_tool_texts(output_message))
             info = SessionInferenceInfo(
                 request_metrics=RequestMetrics(text=Text(input_tokens=prompt_len), image=replayed_images(self.messages)),
                 response_metrics=UnaryResponseMetrics(output_tokens=output_len, server_usage=server_usage),
@@ -1215,7 +1217,7 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
                 output_text=output_text or None,
                 output_message=output_message,
             )
-            actual_tool_names = [tc["function"]["name"] for tc in (tool_calls or [])]
+            actual_tool_names = [tc["function"]["name"] for tc in chat_tool_calls(output_message)]
 
         if self.expected_output_tool_names is not None:
             # Compare as multisets
@@ -1239,7 +1241,7 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
         self,
         response: Optional[ClientResponse],
         config: APIConfig,
-        tokenizer: CustomTokenizer,
+        tokenizer: Optional[CustomTokenizer],
         exception: Exception,
         lora_adapter: Optional[str] = None,
     ) -> InferenceInfo:
@@ -1309,6 +1311,8 @@ class SessionAnthropicMessagesAPIData(SessionChatCompletionAPIData):
             self.max_tokens,
             streaming,
         )
+        if self.reasoning_effort is not None:
+            payload["output_config"] = {"effort": self.reasoning_effort}
 
         if self.expected_output_is_tool_call and self.tool_definitions:
             if self.override_tool_call_max_tokens:
@@ -1344,6 +1348,7 @@ class SessionAnthropicMessagesAPIData(SessionChatCompletionAPIData):
             output_text, server_usage = parsed.output_text, parsed.server_usage
             input_tokens = (server_usage or {}).get("input_tokens")
             output_len = count_anthropic_output_tokens(tokenizer, output_text, parsed.reasoning_text)
+            output_len += count_tool_tokens(tokenizer, [*parsed.tool_names, *parsed.tool_arguments])
             base_info = InferenceInfo(
                 request_metrics=RequestMetrics(
                     text=Text(
@@ -1361,16 +1366,23 @@ class SessionAnthropicMessagesAPIData(SessionChatCompletionAPIData):
                     server_usage=server_usage,
                     reasoning_chunks=parsed.reasoning_chunks,
                     reasoning_chunk_times=parsed.reasoning_chunk_times,
+                    tool_chunks=parsed.tool_chunks,
+                    tool_chunk_times=parsed.tool_chunk_times,
+                    has_tool_calls=parsed.has_tool_calls,
                 ),
                 lora_adapter=lora_adapter,
                 extra_info={"raw_response": parsed.raw_content, "output_message": output_message, "output_text": output_text},
             )
         else:
             data = await response.json()
+            # A 200 whose body is an error payload is that error, not a success.
+            if (error_payload := in_band_error(data)) is not None:
+                raise InBandError(error_payload)
             usage = data.get("usage") or {}
             output_text, output_message = parse_anthropic_content(data.get("content"))
             input_tokens = usage.get("input_tokens")
             output_len = count_anthropic_output_tokens(tokenizer, output_text, parse_anthropic_thinking(data.get("content")))
+            output_len += count_tool_tokens(tokenizer, message_tool_texts(output_message))
             base_info = InferenceInfo(
                 request_metrics=RequestMetrics(
                     text=Text(
@@ -1484,16 +1496,26 @@ class ReplayGraphSessionGeneratorBase(SessionGenerator, LazyLoadDataMixin):
         super().__init__(api_config, config, tokenizer)
         self.config = config
         self.replay_config = replay_config
-        self.mp_manager = mp_manager
         self.num_workers = max(1, num_workers)
         self.base_seed = base_seed if base_seed is not None else 42
 
         self.output_registry = EventOutputRegistry()
         self.worker_tracker = WorkerSessionTracker()
+        # Keep only the queue proxy. Workers receive this datagen by pickle and the
+        # manager itself does not pickle.
         if mp_manager is not None:
             self.session_completion_queue: Any = mp_manager.Queue()
         else:
             self.session_completion_queue = None
+        # Copied into workers along with the generator. Only opt-in runs need a
+        # shared proxy, and only the first incompatible turn per worker uses it.
+        self._warned_reasoning_effort = False
+        self._shared_replay_warnings: Optional[DictProxy[str, str]] = None
+        # Only OTel trace replay exposes the allow-list; the other replay
+        # configs have no recorded effort to forward, so read it defensively.
+        request_params = getattr(replay_config, "replay_request_params", []) if replay_config is not None else []
+        if mp_manager is not None and "reasoning_effort" in request_params:
+            self._shared_replay_warnings = mp_manager.dict()
 
         self.sessions: List[Optional[ReplaySession]] = []
         self._session_ids: List[str] = []
@@ -2099,6 +2121,25 @@ class ReplayGraphSessionGeneratorBase(SessionGenerator, LazyLoadDataMixin):
             raise IndexError(f"Event index {n} out of range (total: {len(self.all_events)})")
         return self.all_events[n]
 
+    def _reasoning_effort_for_target(self, effort: Optional[str], target_api: APIType) -> Optional[str]:
+        request_params = getattr(self.replay_config, "replay_request_params", []) if self.replay_config is not None else []
+        if effort is None or "reasoning_effort" not in request_params:
+            return None
+        supported = _ANTHROPIC_REASONING_EFFORTS if target_api == APIType.AnthropicMessages else _CHAT_REASONING_EFFORTS
+        if effort in supported:
+            return effort
+        if not self._warned_reasoning_effort:
+            self._warned_reasoning_effort = True
+            # setdefault is one atomic operation on the manager's dictionary:
+            # only the worker whose token is stored should emit the warning.
+            token = uuid.uuid4().hex
+            if (
+                self._shared_replay_warnings is None
+                or self._shared_replay_warnings.setdefault("reasoning_effort", token) == token
+            ):
+                logger.warning("Skipping recorded reasoning_effort %r: unsupported by target API %s", effort, target_api.value)
+        return None
+
     def load_lazy_data(self, data: LazyLoadInferenceAPIData) -> InferenceAPIData:
         event = self._resolve_event(data)
 
@@ -2184,7 +2225,8 @@ class ReplayGraphSessionGeneratorBase(SessionGenerator, LazyLoadDataMixin):
 
         api_data_class: type[SessionChatCompletionAPIData] = SessionChatCompletionAPIData
         api_config = getattr(self, "api_config", None)
-        if api_config is not None and api_config.type == APIType.AnthropicMessages:
+        target_api = api_config.type if api_config is not None else APIType.Chat
+        if target_api == APIType.AnthropicMessages:
             api_data_class = SessionAnthropicMessagesAPIData
 
         api_data = api_data_class(
@@ -2203,6 +2245,7 @@ class ReplayGraphSessionGeneratorBase(SessionGenerator, LazyLoadDataMixin):
             expected_output_content=event.expected_output,
             expected_output_is_tool_call=gc.expected_output_is_tool_call if gc else False,
             expected_output_tool_names=gc.expected_output_tool_names if gc else None,
+            reasoning_effort=self._reasoning_effort_for_target(gc.reasoning_effort if gc else None, target_api),
             otel_context=data.otel_context,
             session_id=data.session_id,
             request_session_id=request_session_id,

@@ -48,6 +48,7 @@ from pydantic import ValidationError
 # Ensure project root is on path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from inference_perf.apis.response_errors import InBandError
 from inference_perf.datagen.replay.otel_trace_replay_datagen import OTelTraceReplayDataGenerator
 from inference_perf.datagen.replay.replay_graph_session_datagen import (
     EventFailedError,
@@ -361,6 +362,22 @@ class TestSessionChatCompletionAPIData:
         # Returns SessionInferenceInfo
         assert isinstance(info, SessionInferenceInfo)
         assert info.output_text == "Paris is the capital of France."
+
+    # Unary 200 whose body is `{"error": {...}}`. Must raise InBandError carrying that
+    # body and register no output, rather than record a zero-token turn as a success.
+    @pytest.mark.asyncio
+    async def test_non_streaming_in_band_error_body_raises(self) -> None:
+        registry = EventOutputRegistry()
+        api_data = self._make_api_data("session_1:event_0", registry, WorkerSessionTracker())
+        body = {"error": {"message": "upstream unavailable", "type": "server_error", "code": 503}}
+        response = MagicMock()
+        response.json = AsyncMock(return_value=body)
+
+        with pytest.raises(InBandError) as exc_info:
+            await api_data.process_response(response, make_mock_api_config_streaming(streaming=False), make_mock_tokenizer())
+
+        assert json.loads(str(exc_info.value)) == body
+        assert registry.get_output_by_event_id("session_1:event_0") is None
 
     @pytest.mark.asyncio
     async def test_on_completion_records_in_tracker(self) -> None:
@@ -3152,3 +3169,36 @@ class TestTruncatedSessionReporting:
         assert pushed[0]["session_id"] == "session_1"
         assert pushed[0]["partial"] is True
         assert pushed[0]["event_completion_times"] == {"event_0": 10.0, "event_1": 11.0}
+
+
+# Four local wire captures padded to six sessions by duplicate_sessions_target, then cycled
+# to index 12 as a duration-bounded stage would: every index builds. A cycled index can land
+# on a padding duplicate, whose slot is past the corpus; it must resolve to the trace it copies.
+def test_cycling_a_padded_local_corpus_builds_every_index(tmp_path: Path) -> None:
+    from inference_perf.config import DataConfig
+
+    for i in range(4):
+        rows = [
+            {
+                "path": "/v1/chat/completions",
+                "wire": "openai",
+                "start_unix": 1.0 + n,
+                "headers": {"session_id": f"s{i}"},
+                "request": json.dumps({"model": "m", "messages": [{"role": "user", "content": f"hi {n}"}]}),
+                "model": "m",
+                "status": 200,
+                "response": json.dumps({"choices": [{"message": {"role": "assistant", "content": f"ok {n}"}}]}),
+                "total_ms": 5.0,
+            }
+            for n in range(2)
+        ]
+        (tmp_path / f"task{i}-calls.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    replay = OTelTraceReplayConfig(trace_directory=str(tmp_path), duplicate_sessions_target=6)
+    gen = OTelTraceReplayDataGenerator(
+        api_config=APIConfig(type=APIType.Chat, streaming=False),
+        config=DataConfig(type="otel_trace_replay", otel_trace_replay=replay),
+        tokenizer=None,
+        num_workers=1,
+    )
+    for index in range(13):
+        assert gen.is_session_buildable(index)

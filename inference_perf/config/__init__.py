@@ -14,6 +14,7 @@
 from inference_perf.config.apis import (
     APIConfig,
     APIType,
+    AsyncPollingConfig,
     EmbeddingsConfig,
     EmbeddingsEncodingFormat,
     RerankConfig,
@@ -36,6 +37,7 @@ from inference_perf.config.client.filestorage import (
 from inference_perf.config.client.modelserver import (
     ModelServerClientConfig,
     ModelServerType,
+    WaitFor,
 )
 from inference_perf.config.client.server_metrics import PrometheusClientConfig
 from inference_perf.config.common import Distribution, DistributionType
@@ -57,6 +59,7 @@ from inference_perf.config.datagen import (
     SyntheticMultimodalDatagenConfig,
     TraceConfig,
     TraceFormat,
+    TraceLabTraceReplayConfig,
     VideoDatagenConfig,
     VideoProfile,
     VisionArenaConfig,
@@ -65,6 +68,8 @@ from inference_perf.config.datagen import (
     WeightedVideoProfile,
 )
 from inference_perf.config.loadgen import (
+    BatchJobConfig,
+    BatchLoadStage,
     ConcurrentLoadStage,
     LoadConfig,
     LoadStage,
@@ -97,7 +102,10 @@ __all__ = [
     "AnyResolution",
     "APIConfig",
     "APIType",
+    "AsyncPollingConfig",
     "AudioDatagenConfig",
+    "BatchJobConfig",
+    "BatchLoadStage",
     "CircuitBreakerConfig",
     "ConcurrentLoadStage",
     "Config",
@@ -148,6 +156,7 @@ __all__ = [
     "SyntheticMultimodalDatagenConfig",
     "TraceConfig",
     "TraceFormat",
+    "TraceLabTraceReplayConfig",
     "TraceSessionReplayLoadStage",
     "TriggerConsecutive",
     "TriggerRateOverWindow",
@@ -155,6 +164,7 @@ __all__ = [
     "VideoDatagenConfig",
     "VideoProfile",
     "VisionArenaConfig",
+    "WaitFor",
     "WeightedDuration",
     "WeightedResolution",
     "WeightedVideoProfile",

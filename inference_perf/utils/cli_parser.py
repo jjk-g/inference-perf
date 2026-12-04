@@ -1,8 +1,24 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import argparse
 import json
 import typing
 from enum import Enum
 from pydantic import BaseModel, SecretStr
+
+from inference_perf.analysis.analyze import RATE_CHOICES
 
 
 def unwrap_type(annotation: typing.Any) -> typing.Tuple[typing.Any, bool]:
@@ -35,6 +51,34 @@ def add_global_args(
         parser.add_argument("-a", "--analyze", nargs="*", help="Path to a report directories to analyze", required=False),
         parser.add_argument("-u", "--unified_analysis_dir", help="Unified analysis directory path", required=False),
         parser.add_argument(
+            "--analyze-labels",
+            nargs="+",
+            metavar="LABEL",
+            help="Display names for the --analyze report directories, in the same order. The unified analysis legend uses them",
+            required=False,
+        ),
+        parser.add_argument(
+            "--analyze-rate",
+            help="Request rate on the QPS axis of the analysis charts: the achieved rate or the requested (configured) rate",
+            default="achieved",
+            choices=list(RATE_CHOICES),
+        ),
+        parser.add_argument(
+            "--analyze-latency-stat",
+            metavar="STAT",
+            help="Latency statistic in the analysis charts: mean, median, min, max or a percentile such as p90 or p99",
+            default="mean",
+        ),
+        parser.add_argument(
+            "--analyze-group-by-labels",
+            nargs="+",
+            metavar="LABELS",
+            help="Group the requests of each --analyze report directory by request label and summarize each group. "
+            "Each value is one grouping of comma-separated labels: 'tenant tenant,priority' summarizes per tenant and "
+            "per (tenant, priority) pair. Needs the per-request report of the run",
+            required=False,
+        ),
+        parser.add_argument(
             "--log-level", help="Logging level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
         ),
     ]
@@ -43,7 +87,7 @@ def add_global_args(
         flags = ", ".join(f"`{opt}`" for opt in action.option_strings)
         if action.choices is not None:
             arg_type = f"Enum ({', '.join(str(choice) for choice in action.choices)})"
-        elif action.nargs == "*":
+        elif action.nargs in ("*", "+"):
             arg_type = "list of str"
         else:
             arg_type = "str"

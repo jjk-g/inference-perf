@@ -111,18 +111,27 @@ DOC_LINE = f"What each failure means and how to pass: {DOC_URL}"
 # hits in the pytest process, and coverage in a child starts from the config file with the empty
 # context that marks import time. This pytest plugin, loaded into every test run, carries both back
 # to the test that started the child. It is written outside the tree, so a change cannot edit it.
+# It also caps how much memory one mutant's run may take, see MUTANT_MEMORY_HEADROOM, and ends the
+# processes a mutant's tests fork when that run ends.
 CHILD_PLUGIN = "mutation_child_hits"
 CHILD_PLUGIN_SOURCE = '''"""Carry what a forked child does back to the test that started it."""
 
 import os
+import resource
+import signal
 from pathlib import Path
 
 import pytest
+from mutation_orphan_guard import die_with_parent, note_parent
 
 HITS_DIR = Path(os.environ.get("MUTATION_HITS_DIR", "."))
+MEMORY_HEADROOM = int(os.environ.get("MUTATION_MEMORY_HEADROOM", "0"))
+# mutmut's exit code for a timeout
+TIMEOUT_EXIT = 36
 _current = None
 _count = 0
 _registered = False
+_timer_armed = False
 
 
 def pytest_configure(config):
@@ -130,7 +139,48 @@ def pytest_configure(config):
     # pytest.main can run more than once in a process, and a forked child inherits the handler
     if not _registered:
         _registered = True
-        os.register_at_fork(after_in_child=_in_child)
+        os.register_at_fork(before=note_parent, after_in_child=_in_child)
+    _cap_memory()
+
+
+def _vm_data():
+    try:
+        status = Path("/proc/self/status").read_text()
+    except OSError:
+        return None
+    return next(int(line.split()[1]) * 1024 for line in status.splitlines() if line.startswith("VmData:"))
+
+
+def _cap_memory():
+    # mutmut sets the mutant before each mutant's pytest run, so this skips the stats and clean runs
+    if not MEMORY_HEADROOM or "__mutmut_" not in os.environ.get("MUTANT_UNDER_TEST", ""):
+        return
+    # what the run inherits from mutmut's fork server is already in VmData, so only growth counts
+    start = _vm_data()
+    if start is None:
+        return
+    limit = start + MEMORY_HEADROOM
+
+    # a failed allocation can abort Python, which mutmut reads as suspicious, a survivor. Exiting first
+    # records the timeout mutmut's own timer would have. Checked every 0.1 s of CPU, which a runaway burns
+    def check(signum, frame):
+        if (_vm_data() or 0) > limit:
+            os._exit(TIMEOUT_EXIT)
+
+    global _timer_armed
+    signal.signal(signal.SIGPROF, check)
+    signal.setitimer(signal.ITIMER_PROF, 0.1, 0.1)
+    _timer_armed = True
+    # for processes the tests fork, which inherit the limit but not the timer
+    _, hard = resource.getrlimit(resource.RLIMIT_DATA)
+    soft = limit + MEMORY_HEADROOM // 2
+    resource.setrlimit(resource.RLIMIT_DATA, (soft if hard == resource.RLIM_INFINITY else min(soft, hard), hard))
+
+
+def pytest_unconfigure(config):
+    # interpreter shutdown restores SIGPROF's default action, which would kill the process on the next tick
+    if _timer_armed:
+        signal.setitimer(signal.ITIMER_PROF, 0)
 
 
 def pytest_sessionstart(session):
@@ -146,6 +196,7 @@ def pytest_runtest_setup(item):
 
 
 def _in_child():
+    die_with_parent()
     # only mutmut's stats run records hits. A mutant run reaches the child through the environment
     if os.environ.get("MUTANT_UNDER_TEST") != "stats" or _current is None:
         return
@@ -174,12 +225,66 @@ def pytest_runtest_teardown(item, nextitem):
     state()._stats.update(_current.read_text().split())
     _current.unlink()
 '''
+# mutmut ends a mutant's run with os._exit or a kill. Both skip the exit hook that stops daemon
+# processes, so a Worker the test left waiting would outlive the run and keep its memory. The child
+# plugin's fork hook covers what a test forks itself. Workers are forked by multiprocessing's
+# forkserver, which starts by exec and so runs no fork hook, and each Worker holds the pipe that
+# keeps the server up. STARTUP_SOURCE is the harness directory's sitecustomize: it runs the guard in
+# every interpreter started under a mutant, the server included.
+ORPHAN_GUARD = "mutation_orphan_guard"
+ORPHAN_GUARD_SOURCE = '''"""End a process started or forked under a mutant when its parent exits."""
+
+import os
+import signal
+
+# prctl option: signal this process when its parent exits
+PR_SET_PDEATHSIG = 1
+_forked_from = None
+
+
+def _signal_on_parent_exit():
+    if "__mutmut_" not in os.environ.get("MUTANT_UNDER_TEST", ""):
+        return False
+    # imported here so an interpreter outside a mutant's run pays nothing at startup
+    import ctypes
+
+    try:
+        ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+    except (OSError, AttributeError):
+        # no prctl off Linux
+        return False
+    return True
+
+
+def note_parent():
+    global _forked_from
+    _forked_from = os.getpid()
+
+
+def die_with_parent():
+    # a parent that left before the prctl call never sends the signal
+    if _signal_on_parent_exit() and os.getppid() != _forked_from:
+        os._exit(1)
+
+
+def guard_started_process():
+    if _signal_on_parent_exit():
+        os.register_at_fork(before=note_parent, after_in_child=die_with_parent)
+'''
+STARTUP_SOURCE = f"import {ORPHAN_GUARD}\n\n{ORPHAN_GUARD}.guard_started_process()\n"
+
 CHILD_COVERAGE_CONFIG = """[tool.coverage.run]
 source = ["inference_perf"]
 concurrency = ["multiprocessing"]
 # empty in the pytest process, which reads this before the plugin sets the variable; set in a child
 context = "${MUTATION_CHILD_CONTEXT-}"
 """
+
+# Memory one mutant's tests may allocate on top of what they inherit from mutmut's fork server. A
+# mutant that never leaves a loop can allocate faster than mutmut's timeout fires: on #941 an AsyncMock
+# recording every call grew each worker ~200 MB/s, and four at once killed a 16 GB runner. Past the
+# headroom the run exits as a timeout. Four workers at the cap still fit on that runner.
+MUTANT_MEMORY_HEADROOM = 2 * 1024**3
 
 # Where the plugin and its coverage config are written. main() puts it next to the trees.
 HARNESS_DIR: Path | None = None
@@ -345,6 +450,8 @@ def harness_dir() -> Path:
     plugin = HARNESS_DIR / f"{CHILD_PLUGIN}.py"
     if not plugin.exists():
         plugin.write_text(CHILD_PLUGIN_SOURCE)
+        (HARNESS_DIR / f"{ORPHAN_GUARD}.py").write_text(ORPHAN_GUARD_SOURCE)
+        (HARNESS_DIR / "sitecustomize.py").write_text(STARTUP_SOURCE)
         (HARNESS_DIR / "coverage.toml").write_text(CHILD_COVERAGE_CONFIG)
     return HARNESS_DIR
 
@@ -1196,7 +1303,9 @@ def export_working_tree(dest: Path) -> None:
 
 
 def mutmut(tree: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return run_bounded([sys.executable, "-m", "mutmut", *args], tree, harness_env(tree))
+    # only here: the setup diagnosis reproduces mutmut's clean run, which is not capped
+    env = {**harness_env(tree), "MUTATION_MEMORY_HEADROOM": str(MUTANT_MEMORY_HEADROOM)}
+    return run_bounded([sys.executable, "-m", "mutmut", *args], tree, env)
 
 
 def pytest_command(tests: list[str], pytest_args: list[str]) -> list[str]:
@@ -2011,20 +2120,92 @@ def load_config(merge_base: str) -> dict[str, Any]:
     return fallback
 
 
+def surviving_count(results: dict[str, str]) -> int:
+    """Survivors in a results map: the statuses the per-module table counts as surviving."""
+    return sum(1 for status in results.values() if status in SURVIVED)
+
+
+def previous_surviving(path: str | None) -> int | None:
+    """Survivor count in a previous run's `--output` file, or None with nothing to compare against.
+
+    The file is missing on the first night, after artifact expiry and when the fetch failed, and a
+    night must not fail over a bad artifact, so a file that does not hold a non-empty results map
+    counts the same.
+    """
+    if path is None:
+        return None
+    try:
+        loaded = json.loads(Path(path).read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(loaded, dict) or not loaded or not all(isinstance(status, str) for status in loaded.values()):
+        return None
+    return surviving_count(loaded)
+
+
+def whole_package_report(results: dict[str, str], budget_note: str, previous: int | None) -> str:
+    """The per-module survivor table with the totals and the delta against the previous run's results.
+
+    `budget_note` marks a run the budget stopped: its counts are a floor, mutants the run never
+    reached stay `not checked`, and comparing a floor against a full night would read as a drop,
+    so the partial report carries the note instead of a delta.
+    """
+    totals: dict[str, Counter[str]] = {}
+    for mutant, status in results.items():
+        module = mutant.partition("__mutmut_")[0].rpartition(".")[0]
+        totals.setdefault(module, Counter())["survived" if status in SURVIVED else "other"] += 1
+    lines = [budget_note, ""] if budget_note else []
+    lines += ["| Module | Mutants | Surviving |", "|---|---|---|"]
+    for module, counts in sorted(totals.items(), key=lambda kv: -kv[1]["survived"]):
+        lines.append(f"| `{module}` | {sum(counts.values())} | {counts['survived']} |")
+    surviving = surviving_count(results)
+    if budget_note:
+        not_reached = sum(1 for status in results.values() if status == "not checked")
+        floor = "The counts are a floor, so there is no delta against the previous run."
+        lines += ["", f"{len(results)} mutants, {surviving} surviving, {not_reached} not reached. {floor}"]
+    elif previous is None:
+        lines += ["", f"{len(results)} mutants, {surviving} surviving. No previous run to compare against."]
+    else:
+        delta = f"(previous run: {previous}, delta {surviving - previous:+d})"
+        lines += ["", f"{len(results)} mutants, {surviving} surviving {delta}."]
+    return "\n".join(lines) + "\n"
+
+
 def whole_package(args: argparse.Namespace) -> None:
-    """Mutate every source file against the full unit suite and print survivors per module. Takes hours."""
+    """Mutate every source file against the full unit suite and report survivors per module. Takes hours.
+
+    A run the budget stops still reads what settled, reports it as a partial table, writes `--output`
+    and exits 1, so the workflow's step summary and artifact carry what the night reached.
+    """
     config: dict[str, Any] = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["mutmut"]
     workdir = Path(tempfile.mkdtemp(prefix="mutation-all-"))
-    global HARNESS_DIR
+    global HARNESS_DIR, BUDGET
     HARNESS_DIR = workdir.parent / (workdir.name + "-harness")
+    budget_note = ""
+    results: dict[str, str] = {}
     try:
         export_working_tree(workdir)
         side = Side(tree=workdir, tests=unit_suite(workdir), pragmas_stripped=strip_no_mutate_pragmas(workdir))
         files = sorted(str(p.relative_to(workdir)) for p in (workdir / SOURCE_PREFIX).rglob("*.py"))
         write_config(workdir, config, [f for f in files if mutable(f, config.get("do_not_mutate", []))], side.tests)
-        run_mutmut(side, [], args.max_children, [str(a) for a in config.get("pytest_add_cli_args", [])])
-        results: dict[str, str] = {}
-        for line in mutmut(workdir, "results", "--all", "true").stdout.splitlines():
+        PROGRESS.stage = "mutating the whole package"
+        try:
+            run_mutmut(side, [], args.max_children, [str(a) for a in config.get("pytest_add_cli_args", [])])
+            PROGRESS.stage = "reading the results"
+            read = mutmut(workdir, "results", "--all", "true")
+            if read.returncode != 0:
+                raise MutationRunError(f"mutmut results failed in {workdir} (exit {read.returncode}):\n{read.stderr[-3000:]}")
+        except BudgetExhausted:
+            # the budget is spent, so reading what the run settled must not go back through it
+            BUDGET = Budget(None)
+            budget_note = f"Ran out of the {args.budget_minutes:g} minute budget while {PROGRESS.stage}."
+            read = mutmut(workdir, "results", "--all", "true")
+            if read.returncode != 0:
+                # the kill can land mid-write and leave mutant state `mutmut results` refuses, so say
+                # what broke instead of passing a short table off as everything the night settled
+                print(f"mutmut results failed after the budget stop (exit {read.returncode}):\n{read.stderr[-3000:]}")
+                budget_note += " Reading the partial results failed, so the table may be missing mutants."
+        for line in read.stdout.splitlines():
             mutant, sep, status = line.strip().rpartition(": ")
             if sep and "__mutmut_" in mutant:
                 results[mutant] = status
@@ -2038,16 +2219,16 @@ def whole_package(args: argparse.Namespace) -> None:
         else:
             shutil.rmtree(workdir, ignore_errors=True)
             shutil.rmtree(harness_dir(), ignore_errors=True)
-    totals: dict[str, Counter[str]] = {}
-    for mutant, status in results.items():
-        module = mutant.partition("__mutmut_")[0].rpartition(".")[0]
-        totals.setdefault(module, Counter())["survived" if status in SURVIVED else "other"] += 1
-    print("| Module | Mutants | Surviving |\n|---|---|---|")
-    for module, counts in sorted(totals.items(), key=lambda kv: -kv[1]["survived"]):
-        print(f"| `{module}` | {sum(counts.values())} | {counts['survived']} |")
-    surviving = sum(c["survived"] for c in totals.values())
-    print(f"\n{len(results)} mutants, {surviving} surviving.")
+    summary = whole_package_report(results, budget_note, previous_surviving(args.previous_results))
+    print(summary)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(summary)
     Path(args.output).write_text(json.dumps(results, indent=2) + "\n")
+    if budget_note:
+        if os.environ.get("GITHUB_ACTIONS"):
+            print(f"::error title=Nightly mutation::{budget_note}")
+        sys.exit(1)
 
 
 def red_base(base_ref: str, merge_base: str, failure: SetupFailure) -> MutationRunError:
@@ -2065,6 +2246,10 @@ def main() -> None:
     parser.add_argument("--max-children", type=int, default=os.cpu_count() or 4, help="Parallel mutmut workers")
     parser.add_argument("--keep", action="store_true", help="Keep the mutation trees for debugging")
     parser.add_argument("--output", default="mutation.json", help="Where to write the full results")
+    parser.add_argument(
+        "--previous-results",
+        help="With --all: a previous run's --output file, for the night over night delta in the report",
+    )
     parser.add_argument(
         "--budget-minutes",
         type=float,

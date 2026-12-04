@@ -30,7 +30,7 @@ Controls the API interaction behavior. If SLO headers are present, each request 
 
 ```yaml
 api:
-  type: completion             # API type (completion|chat|anthropic_messages|embeddings|rerank)
+  type: completion             # API type (completion|chat|anthropic_messages|embeddings|rerank|sglang_generate)
   streaming: true             # Enable streaming for TTFT, ITL, and TPOT metrics
   headers:                     # Optional custom HTTP headers
     x-inference-model: llama
@@ -40,7 +40,14 @@ api:
   slo_unit: "ms"               # Optional SLO unit (e.g., ms, s), default is ms
   slo_tpot_header: "x-slo-tpot-ms"        # Optional header name for TPOT SLO Header, default is x-slo-tpot-ms
   slo_ttft_header: "x-slo-ttft-ms"        # Optional header name for TTFT SLO Header, default is x-slo-ttft-ms
+  slo_request_latency_header: "x-slo-request-latency-ms" # Optional header name for request latency/deadline SLO, default is x-slo-request-latency-<slo_unit>
+  clean_tool_schemas: false    # Optional: rewrite tool schemas for strict servers (see below), default is false
+  return_token_ids: false      # Optional: build the token timeline from token ids the server returns (see below), default is false
 ```  
+
+Tool parameter schemas (from trace replay or agentic datagen) are sent to the server unchanged by default. Some servers reject valid JSON Schema that they do not support. For example, vLLM with the xgrammar backend and llm-d-inference-sim reject `default`, `title`, numeric/array constraints, `anyOf`/`oneOf`, object-valued `additionalProperties` and `type: object` without `properties`. Set `clean_tool_schemas: true` to rewrite each schema into a subset these servers accept. This applies to `chat` (`tools[].function.parameters`) and `anthropic_messages` (`tools[].input_schema`). The rewrite changes the prompt the server tokenizes, so enable it only when the server rejects the recorded schemas. This also means the token count emitted from the server is different from the client-side tokenization.
+
+Set `return_token_ids: true` to send `return_token_ids` with every request. A server that supports it (vLLM) then returns the ids of the tokens each streamed chunk generated, and the token timeline is built from those ids instead of from re-tokenized text. See [token ids from the server](metrics.md#token-ids-from-the-server). It needs `streaming: true` and `type: chat` or `completion`. The first chunk of each response also carries the prompt's ids, so responses to long prompts get larger. A server that does not know the field may reject the request.
 
 With `type: embeddings`, requests go to `/v1/embeddings`. Embeddings responses have no generated tokens, so `streaming` and `response_format` are not supported and TTFT, TPOT, ITL and NTPOT are not reported. Request options go under `embeddings`:
 
@@ -65,6 +72,25 @@ api:
     documents_field: documents # Optional request field name for the documents list
     top_n: 5                   # Optional; ask the server to return only the top N results
 ```
+
+With `type: sglang_generate`, requests go to SGLang's native `/generate` route as `text` plus `sampling_params` (`max_new_tokens`, `ignore_eos`), with no `model` field. Prompt and completion token counts come from the response's `meta_info`, and `meta_info.cached_tokens` is reported as cached prompt tokens. Streaming reads both the server's default cumulative chunks and the delta chunks of a server started with `--incremental-streaming-output`. Either way, the per-request report records each streamed chunk as only its new text (`response_chunks`), so every token is counted once; the raw body is kept in `response`. `response_format` and `load.lora_traffic_split` are not supported yet. It works with the `sglang` and `mock` server types and the `synthetic` and `mock` data generators.
+
+For asynchronous enqueue endpoints that return HTTP `202 Accepted` with a request ID and serve the terminal completion on a status endpoint (for example, the `llm-d` Coordinator async-broker), configure `async_polling` with `streaming: false`:
+
+```yaml
+api:
+  type: chat
+  streaming: false
+  headers:
+    x-llm-d-async-mode: enqueue
+    x-llm-d-tenant: batch
+  async_polling:
+    poll_url_template: /v1/requests/{id}  # Relative path (joined to server.base_url) containing {id}
+    id_json_field: id                     # Dot-separated JSON field in the 202 body
+    poll_interval_sec: 0.5                # Delay between GET polls while the server returns 202
+```
+
+While the server responds `202`, the client polls `poll_url_template` until a terminal `200` (parsed as a standard response), non-`200`/`202` HTTP error (recorded without re-POSTing), or `load.request_timeout` (including one final poll at the deadline). End-to-end request latency spans from initial enqueue dispatch to the terminal poll response; because the first poll fires after `poll_interval_sec` and completions are observed on the next poll, measured latency can read up to `poll_interval_sec` higher than server completion, and polling adds roughly `pending_requests / poll_interval_sec` GET requests per second to the gateway. `api.async_polling` is experimental: its config keys may change until [#800](https://github.com/kubernetes-sigs/inference-perf/issues/800) and [#909](https://github.com/kubernetes-sigs/inference-perf/issues/909) settle where async transport and delivery options live.
 
 ### Data Generation
 
@@ -172,7 +198,7 @@ Its `min` and `max` must be within `[0, 1]`; for distributions other than
 throughout the prompt. Token and media count distributions continue to produce
 integers.
 
-The reportgen output adds `throughput.{images,videos,audios}_per_sec`, `request_size_bytes`, and per-modality distribution blocks (`image.{count,pixels,bytes,aspect_ratio}`, `video.{count,frames,pixels,bytes,aspect_ratio}`, `audio.{count,seconds,bytes}`) to `summary_lifecycle_metrics.json`.
+The reportgen output adds `throughput.{images,videos,audios}_per_sec`, `request_size_bytes`, and per-modality distribution blocks (`image.{count,pixels,bytes,aspect_ratio}`, `video.{count,frames,pixels,bytes,aspect_ratio,seconds}`, `audio.{count,seconds,bytes}`) to `summary_lifecycle_metrics.json`. A field the client never measured, such as the size of media sent as a URL, is left out of its distribution rather than counted as 0. Media a response returns is reported the same way under `output_image`, `output_video`, `output_audio` and `throughput.output_{images,videos,audios}_per_sec`, present only when some response returned media. The same counts and sizes are exported on `/metrics`, see [runtime_metrics.md](runtime_metrics.md).
 
 ##### Wire formats
 
@@ -207,12 +233,12 @@ Defines the benchmarking load pattern:
 
 ```yaml
 load:
-  type: constant|poisson|concurrent|trace_session_replay # Load pattern type
+  type: constant|poisson|concurrent|trace_session_replay|batch # Load pattern type
   interval: 1.0                     # Seconds between request batches
   stages:                           # Load progression stages
     - rate: 1                       # Requests per second (CONSTANT or POISSON LOADS)
       duration: 30                  # Seconds to maintain this rate (CONSTANT or POISSON LOADS)
-      concurrency_level: 3          # Level of concurrency/number of worker threads (CONCURRENT LOADS)
+      concurrency_level: 3          # Level of concurrency/number of worker threads (CONCURRENT LOADS, defaults to num_conversations for conversation_replay)
       num_requests: 40              # Number of requests to be processed by concurrency_level worker threads (CONCURRENT LOADS)
   num_workers: 4                    # Concurrent worker threads (default: cgroup-aware CPU count: min(CPU affinity, cgroup CPU quota when present, host CPUs))
   worker_max_concurrency: 10        # Max concurrent requests per worker
@@ -228,7 +254,7 @@ load:
       split: 0.5
 ```
 
-**Note:** `trace_session_replay` load type has different stage parameters. See [OpenTelemetry Trace Replay](#opentelemetry-trace-replay) for configuration details.
+**Note:** `trace_session_replay` load type has different stage parameters. See [OpenTelemetry Trace Replay](#opentelemetry-trace-replay) for configuration details. So does `batch`; see [Batch Load](#batch-load).
 
 #### Retrying Transport Faults
 
@@ -284,6 +310,51 @@ load:
     saturation_percentile: 95   # Percentile of sampled rates to select as saturation point
 ```
 
+#### Batch Load
+
+`load.type: batch` sends records through the OpenAI Batch API (`/v1/files` and `/v1/batches`), as
+llm-d-batch-gateway serves it, instead of one HTTP request per record. A stage lists batch jobs, which are
+submitted together. Stages run in order, and each stage starts the data over, as request stages do. The batch
+load type is experimental: its config keys may change until
+[#800](https://github.com/kubernetes-sigs/inference-perf/issues/800) settles where delivery modes are configured.
+
+<!-- checked-example -->
+```yaml
+load:
+  type: batch
+  stages:
+    - batches:                    # Batch jobs submitted together
+        - batch_size: 1000        # Records in the batch, one input line each
+          completion_window: 30m  # Sent to /v1/batches as given. Default 24h, the only window OpenAI accepts
+        - batch_size: 1000
+      poll_interval_sec: 5        # Seconds between status checks of each batch. Default 5
+```
+
+For each job, the run writes one input line per record, uploads the file, creates the batch, and polls it
+until it is completed, failed, expired or cancelled. It then downloads the output and error files and logs
+how many lines got status 200, how many failed, and how many got no answer, along with any errors the batch
+reports. The line is a warning when any line failed or got no answer. A stage whose batches do not all
+complete is marked failed. The run writes no request lifecycle reports, because a batch gives its lines no
+timings of their own.
+
+- `api.type` must be `completion`, `chat` or `embeddings`, and `api.streaming` must be `false`.
+- A line's body is the one the HTTP path would send for the record, `api.response_format` and
+  `api.clean_tool_schemas` included.
+- `server.type` must be an OpenAI-compatible type (`vllm`, `sglang` or `tgi`). The run sends to its base URL
+  with its API key, `api.headers` and TLS files, and each line names the model a request would. A server with
+  no `/v1/models`, such as llm-d-batch-gateway, needs `server.model_name` and
+  `tokenizer.pretrained_model_name_or_path` set. `load.request_timeout` applies to each Batch API call,
+  uploads and downloads included. Unset, aiohttp's default of 5 minutes per call applies, so raise it for
+  large files.
+- The Batch API calls are made from the main process, so `num_workers` and `worker_max_concurrency` do not
+  apply. `sweep` and `lora_traffic_split` are not supported.
+- A job that fails, for example on a refused call or a dropped connection, fails its stage, and the other
+  jobs and stages go on. Polls are not retried, so one failed poll ends its job. Each batch's id is logged
+  when it is created, so a batch left running can be found on the server.
+- After Ctrl-C no batch is created: a job whose file is still uploading finishes the upload and stops there.
+  The run stops waiting for batches already created after the next poll, and they keep running on the
+  server.
+
 ### Model Server
 
 Configures connection to the model serving backend:
@@ -297,6 +368,8 @@ server:
   api_key: ""                                         # Optional API key for authenticated endpoints
   cert_path: ""                                       # Optional path to a client TLS certificate (mutual TLS)
   key_path: ""                                        # Optional path to the private key for cert_path
+  wait_for: ready                                     # What to wait for before the first request (ready|reachable|none)
+  wait_timeout: 600                                   # Optional; seconds the wait_for wait may last (default 600)
 ```
 
 `server.type` selects the model server (vLLM by default). Verified servers are vLLM,
@@ -325,6 +398,39 @@ servers that serve exactly one model need no model identifier at all. The lookup
 
 The same `/v1/models` lookup validates LoRA adapter names when
 `load.lora_traffic_split` is configured.
+
+`server.wait_for` sets what the client waits for before the first request. The wait
+polls the profile's readiness route (`/health` for vLLM, `/v1/models` for SGLang and
+TGI) once a second for up to `server.wait_timeout` seconds, 600 by default:
+
+- `ready` (default): until the route answers 200. A 404 means the route is not served
+  there, and the run starts without waiting.
+- `reachable`: until the route gives any HTTP response. A gateway in front of a pool
+  that has scaled to zero answers 503, and the run's first requests are what bring the
+  servers up. A probe that connects and then gets no response within 5 seconds also
+  counts, since such a gateway may hold it until a backend exists.
+- `none`: no wait.
+
+With `ready`, a route that answers anything other than 200, 404, 401 or 403 is polled for
+the whole budget, and the run then fails. Lower `server.wait_timeout` to fail sooner.
+
+The `reachable` probe is itself a request to the gateway. A gateway that scales up on
+any request starts the cold start at the probe rather than at the first measured
+request, so the run measures only what is left of it. Use `none` when the whole cold
+start has to land inside the run.
+
+With `reachable` or `none`, the client sends nothing else to the server before the
+run. `server.model_name` is required, the tokenizer loads from
+`tokenizer.pretrained_model_name_or_path` or else `server.model_name` with no `root`
+fallback, and LoRA adapter names are not checked.
+
+```yaml
+server:
+  type: vllm
+  base_url: http://gateway:80
+  model_name: Qwen/Qwen3-8B
+  wait_for: reachable
+```
 
 Example — let both the model name and the tokenizer be auto-detected:
 
@@ -432,11 +538,19 @@ In `trace_session_replay` runs, each entry also carries a top-level
 successful entry with `request_latency`, `normalized_time_per_output_token`,
 `time_to_first_token`, `time_per_output_token`, `inter_token_latency` (mean),
 `inter_token_latencies` (per-token deltas), `input_tokens`, `output_tokens`,
-and the request's `ttft_slo_sec`/`tpot_slo_sec` SLOs — the same values (and
-the same tokenizer-based correction from raw streaming chunks) used to compute
-the `summary_lifecycle_metrics.json` / `stage_*_lifecycle_metrics.json`
-aggregates. Non-streamed or non-streamable requests report `null` for
-`time_to_first_token`, `time_per_output_token`, and `inter_token_latency`.
+`output_len`, `tpot_output_tokens`, and the request's
+`ttft_slo_sec`/`tpot_slo_sec` SLOs (plus `request_latency_slo_sec` when a
+request-latency/deadline SLO header is set) — the same values (and the same
+tokenizer-based correction from raw streaming chunks) used to compute the
+`summary_lifecycle_metrics.json` / `stage_*_lifecycle_metrics.json`
+aggregates. Token counts keep the summary's provenance: `output_tokens` is the
+server's `usage` count with the client count as the fallback, `output_len` is
+the client-side re-tokenization, and `tpot_output_tokens` is the count N selected
+by `use_server_output_tokens`. Measurable `time_per_output_token` divides by N - 1;
+`normalized_time_per_output_token` divides by N. These three token counts are
+integers, or `null` when response metrics are absent. Non-streamed or non-streamable
+requests report `null` for `time_to_first_token`, `time_per_output_token`, and
+`inter_token_latency`.
 
 ### Storage
 
@@ -511,14 +625,17 @@ Runtime metrics inference-perf exports about the benchmark run itself (stage sta
 ```yaml
 observability:
   metrics:
-    port: 9464   # Port of the endpoint. 0 picks an ephemeral port, logged at startup
+    port: 9464            # Port of the endpoint. 0 picks an ephemeral port, logged at startup
+    linger_seconds: 30    # How long the endpoint stays up after the run ends. 0 stops it once the reports are saved
 ```
 
 Metrics are always collected in-process, where they drive the progress bars. The HTTP `/metrics` endpoint starts only when `observability.metrics` is set, so a run that never asked for it opens no port. `metrics: {}` serves on the default port. A bare `metrics:` with nothing under it is YAML null and leaves the endpoint off. Passing `--observability.metrics.port` on the command line also turns it on.
 
 The endpoint binds every interface, so a scraper reaches it by pod IP in Kubernetes or through `docker run -p`. The Helm chart values and the `deploy/` Job turn it on. The root `config.yml` does not, so the README quickstart exposes nothing. If the port cannot be bound, the run continues without the endpoint and logs an error. The reports are unaffected.
 
-Transient signals (current stage, in-flight requests) only exist while the run is active, so they need a scraper attached during the run. The last scrape can land up to one scrape interval before the run ends, and a run shorter than the interval may not be scraped at all. The final numbers are in the reports.
+After the run ends the endpoint stays up for `linger_seconds` (default 30), counted from the end of the load, so a scraper can collect the final counters and the last stage's end timestamp. Report generation and saving happen inside that window, so the wait never delays the reports. Set `linger_seconds` to at least the scrape interval, or the last scrape may still miss the end of the run. The wait applies only when the endpoint is running, and `linger_seconds: 0` stops it as soon as the reports are saved. SIGINT or SIGTERM ends the wait immediately, and a run that was interrupted does not linger. The Helm chart and the `deploy/` Job inherit the 30 second default.
+
+Transient signals (current stage, in-flight requests) only exist while the run is active, so they need a scraper attached during the run. The final numbers are in the reports.
 
 ## Full Configuration Examples
 
@@ -664,6 +781,9 @@ data:
       - "path/to/trace1.json"
       - "path/to/trace2.json"
     trace_directory: "path/to/traces/"            # OR: all .json files in directory
+    # Either may be s3:// (e.g. "s3://bucket/runs/*/*-calls.jsonl.zst"); credentials come from AWS_* env vars or a profile
+    remote_cache_dir: "/scratch/trace-cache"      # Cache for s3:// traces (default: <temp dir>/inference-perf-<user>/trace-cache)
+    remote_cache_max_gb: 10                       # Cache disk budget; 0 keeps only running sessions' traces
 
     # Model configuration
     use_static_model: true                        # Override recorded model names
@@ -674,6 +794,7 @@ data:
 
     # Generation parameters
     default_max_tokens: 1000                      # Fallback if output tokens are set to 0 in the otel file
+    replay_request_params: [reasoning_effort]      # Optional; defaults to [] (no recorded parameters replayed)
 
     # Error handling
     include_errors: false                         # Skip spans with error status, that is, status != 0 (default)
@@ -696,6 +817,17 @@ load:
   num_workers: 4                                  # Worker processes
   worker_max_concurrency: 10                      # Max concurrent requests per worker
 ```
+
+`replay_request_params: [reasoning_effort]` forwards recorded effort from native
+OTel spans or Chat Completions, Responses, and Anthropic Messages wire captures.
+Replay sends it as `reasoning_effort` for Chat Completions or
+`output_config.effort` for Anthropic Messages. Spans do not record which API
+produced them, so the value is passed through unchanged and checked against the
+target API's documented values; a value the target does not accept is omitted,
+with one warning per run. Model-specific support is still up to the target
+server. With the default `[]`, replay sends neither field. Only
+`otel_trace_replay` exposes this option, because the other replay sources have
+no recorded effort to forward.
 
 #### Stage Configuration
 

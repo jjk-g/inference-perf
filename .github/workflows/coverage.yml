@@ -14,6 +14,12 @@ on:
 permissions:
   contents: read
 
+# explicit bash runs every step with -eo pipefail, so a pipe can't swallow a
+# failure. tests/test_check_workflow_shell.py holds every workflow to it.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   coverage:
     runs-on: ubuntu-latest
@@ -32,7 +38,10 @@ jobs:
         id: changes
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            if git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -qv '\.md$'; then
+            # read the list before matching: under pipefail, grep -q exiting on its
+            # first hit can SIGPIPE git and turn a match into a skipped check
+            changed="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")"
+            if [ -n "$changed" ] && grep -qv '\.md$' <<<"$changed"; then
               echo "code=true" >> "$GITHUB_OUTPUT"
             else
               echo "code=false" >> "$GITHUB_OUTPUT"
@@ -114,7 +123,9 @@ jobs:
       - name: Check for source changes
         id: changes
         run: |
-          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -qE '^(inference_perf|tests)/.*\.py$|^(pdm\.lock|pyproject\.toml)$|^scripts/check_mutation_regression\.py$|^\.github/workflows/coverage\.yml$'; then
+          # same SIGPIPE hazard as the coverage job above
+          changed="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")"
+          if grep -qE '^(inference_perf|tests)/.*\.py$|^(pdm\.lock|pyproject\.toml)$|^scripts/check_mutation_regression\.py$|^\.github/workflows/coverage\.yml$' <<<"$changed"; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
@@ -144,12 +155,16 @@ jobs:
           pdm sync -d -G analysis -G otel
       # The budget sits 10 minutes under the job's timeout-minutes, which also covers setup and the
       # upload, so a slow run fails with a summary instead of being cancelled without one.
+      # The step timeout catches a run that overruns the budget anyway. The runner counts a step
+      # timeout as a step failure, which continue-on-error absorbs. A job timeout cancels the job
+      # instead, which fails the workflow and holds the merge gate.
       # continue-on-error keeps the job green on a FAIL verdict, a budget
       # overrun or a script error. The summary and the inline annotations
       # still land, only the merge gate stops seeing them.
       - name: Run mutation ratchet
         if: steps.changes.outputs.code == 'true'
         continue-on-error: true
+        timeout-minutes: 85
         run: pdm run check:mutation --base "origin/${{ github.base_ref }}" --budget-minutes 80
       - name: Upload mutation results
         if: always() && steps.changes.outputs.code == 'true'
